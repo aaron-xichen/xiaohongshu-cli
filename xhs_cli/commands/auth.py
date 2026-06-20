@@ -6,7 +6,7 @@ import click
 
 from ..client import XhsClient
 from ..command_normalizers import normalize_xhs_user_payload
-from ..cookies import clear_cookies, get_cookies
+from ..cookies import clear_cookies, extract_browser_cookies, get_cookies, save_cookies
 from ..exceptions import XhsApiError
 from ..formatter import (
     console,
@@ -16,6 +16,15 @@ from ..formatter import (
     success_payload,
 )
 from ._common import handle_errors, run_client_action, structured_output_options
+
+
+# Chromium-based browsers (Chrome, Edge, 豆包/Doubao, …) keep freshly-set
+# cookies in memory and commit them to their on-disk SQLite store on a periodic
+# timer (~30s) or when the browser quits. Since cookies are read from that disk
+# store, a session created moments before login may not be visible yet. Re-read
+# the browser for a short while to catch that flush.
+_SESSION_FLUSH_TIMEOUT_S = 35.0
+_SESSION_FLUSH_POLL_S = 3.0
 
 
 def _emit_payload(data: dict[str, object], *, as_json: bool, as_yaml: bool) -> bool:
@@ -29,6 +38,13 @@ def _is_valid_login(user: dict[str, object]) -> bool:
         return False
     nickname = user.get("nickname", "")
     return bool(nickname and nickname != "Unknown")
+
+
+def _fetch_user(cookies: dict[str, str]) -> dict[str, object]:
+    """Fetch and normalize the current user for the given cookies."""
+    with XhsClient(cookies) as client:
+        info = client.get_self_info()
+    return normalize_xhs_user_payload(info)
 
 
 def _print_login_success(user: dict[str, object]) -> None:
@@ -102,21 +118,52 @@ def login(ctx, cookie_source: str | None, as_json: bool, as_yaml: bool, use_qrco
         browser, cookies = get_cookies(cookie_source, force_refresh=True)
         print_success(f"Cookies extracted from {browser}")
 
-        # Verify by fetching user info, retry once if session not yet propagated
-        with XhsClient(cookies) as client:
-            info = client.get_self_info()
-        user = normalize_xhs_user_payload(info)
+        user = _fetch_user(cookies)
 
-        if not _is_valid_login(user):
+        # The login session token (web_session) may still be buffered in the
+        # browser's memory and not yet written to its on-disk cookie store.
+        # For an explicit browser source, re-read it for a short while to catch
+        # the periodic flush instead of failing immediately.
+        if (
+            not _is_valid_login(user)
+            and not cookies.get("web_session")
+            and cookie_source != "auto"
+        ):
+            console.print(
+                f"[yellow]No login session on disk yet — waiting for {browser} "
+                f"to flush cookies (up to {int(_SESSION_FLUSH_TIMEOUT_S)}s). "
+                f"Tip: fully quitting {browser} (Cmd+Q) makes this instant.[/yellow]"
+            )
+            deadline = time.monotonic() + _SESSION_FLUSH_TIMEOUT_S
+            while time.monotonic() < deadline and not cookies.get("web_session"):
+                time.sleep(_SESSION_FLUSH_POLL_S)
+                refreshed = extract_browser_cookies(cookie_source)
+                if refreshed:
+                    browser, cookies = refreshed
+                    save_cookies(cookies)
+            if cookies.get("web_session"):
+                user = _fetch_user(cookies)
+        elif not _is_valid_login(user):
+            # Session token is present but rejected; allow brief propagation.
             time.sleep(2.5)
-            with XhsClient(cookies) as client:
-                info = client.get_self_info()
-            user = normalize_xhs_user_payload(info)
+            user = _fetch_user(cookies)
 
         if not _is_valid_login(user):
+            if not cookies.get("web_session"):
+                raise XhsApiError(
+                    f"Read cookies from {browser}, but no login session "
+                    "(web_session) was saved to disk.\n"
+                    f"• If you ARE logged in: fully quit {browser} (Cmd+Q) so it "
+                    "writes the session to disk, then re-run this command.\n"
+                    "• If you are NOT logged in: sign in at xiaohongshu.com in "
+                    f"{browser} first.\n"
+                    "• Or use: xhs login --qrcode"
+                )
             raise XhsApiError(
-                "Browser cookies were extracted, but the session appears invalid "
-                "(guest or incomplete profile). Try: xhs login --qrcode"
+                "Browser cookies were extracted, but the session is invalid "
+                "(guest or incomplete profile) — it may have expired. "
+                f"Re-log in at xiaohongshu.com in {browser}, or use: "
+                "xhs login --qrcode"
             )
 
         if not _emit_payload({"authenticated": True, "user": user}, as_json=as_json, as_yaml=as_yaml):
